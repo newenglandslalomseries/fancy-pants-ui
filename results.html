@@ -158,8 +158,8 @@
                     <label for="randomizeClassOrder" class="text-sm text-gray-600 cursor-pointer">Random class order</label>
                 </div>
                 <div class="flex items-center gap-2">
-                    <input type="checkbox" id="showStationAnomalies" onchange="handleShowStationAnomaliesChange()" class="w-4 h-4 text-amber-600 rounded border-gray-300 focus:ring-amber-500 peer disabled:opacity-50 disabled:cursor-not-allowed">
-                    <label for="showStationAnomalies" class="text-sm text-gray-600 cursor-pointer peer-disabled:opacity-50 peer-disabled:cursor-not-allowed">Station anomalies</label>
+                    <input type="checkbox" id="showDataIssues" onchange="updateDisplay()" class="w-4 h-4 text-amber-600 rounded border-gray-300 focus:ring-amber-500">
+                    <label for="showDataIssues" class="text-sm text-gray-600 cursor-pointer">Data issues</label>
                 </div>
                 <div id="tandemCheckboxGroup" class="flex items-center gap-2 hidden">
                     <input type="checkbox" id="showTandem" onchange="handleSelectionChange()" class="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500">
@@ -174,9 +174,9 @@
             <p id="loadingText" class="text-gray-500 animate-pulse">Processing data...</p>
         </div>
 
-        <!-- Errors Section -->
-        <div id="errorsContainer" class="mb-8 hidden">
-            <!-- Errors table will be injected here -->
+        <!-- Data Issues Section -->
+        <div id="issuesContainer" class="mb-8 hidden">
+            <!-- Data issues panel will be injected here -->
         </div>
 
         <!-- Dashboard Section (Distribution Overview) -->
@@ -248,7 +248,7 @@
             parseToNumeric,
             formatBytes,
             processResultsData,
-            checkStationAnomalies,
+            sheetCsvUrl,
             getFastestScoresByClass,
             formatScoreDisplay,
             COL_BIB,
@@ -259,6 +259,7 @@
             MIN_TIME_SAMPLE,
             MAX_TIME_SAMPLE
         } from './results.js';
+        import { validateRace, countBySeverity } from './validation.js';
 
         // Fallback Configuration
         const FALLBACK_RACES = {
@@ -302,33 +303,24 @@
         let sheetId = '';
         let gid = '';
         let allData = [];
-        let errorData = [];
-        let anomalies = [];
         let allRacerRows = [];
+        let issues = [];
+        let hasRawSheet = false;
         let statsChart = null;
 
         async function init() {
             await loadRaces();
         }
 
-        async function loadRaces() {
+        async function fetchRacesConfig() {
+            const response = await fetch(`races.json?t=${Date.now()}`);
+            if (!response.ok) throw new Error('File not found');
+            const data = await response.json();
+            return data.races.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+        }
+
+        function populateRaceSelect(selectedName = null) {
             const raceSelect = document.getElementById('raceSelect');
-            try {
-                const response = await fetch('races.json');
-                if (!response.ok) throw new Error('File not found');
-                const data = await response.json();
-                currentRaces = data.races;
-            } catch (e) {
-                currentRaces = FALLBACK_RACES.races;
-            }
-
-            // Sort currentRaces by date descending
-            currentRaces.sort((a, b) => {
-                const dA = a.date || '';
-                const dB = b.date || '';
-                return dB.localeCompare(dA);
-            });
-
             raceSelect.innerHTML = '';
             currentRaces.forEach((race, index) => {
                 const option = document.createElement('option');
@@ -337,31 +329,27 @@
                 raceSelect.appendChild(option);
             });
 
-            if (currentRaces.length > 0) {
+            if (currentRaces.length === 0) return;
+
+            let initialIndex = selectedName ? currentRaces.findIndex(r => r.name === selectedName) : -1;
+            if (initialIndex === -1) {
                 const today = new Date();
                 const target = new Date(today.getTime() + 7 * 24 * 60 * 60 * 1000);
-                const targetYear = target.getFullYear();
-                const targetMonth = String(target.getMonth() + 1).padStart(2, '0');
-                const targetDay = String(target.getDate()).padStart(2, '0');
-                const targetStr = `${targetYear}-${targetMonth}-${targetDay}`;
-
-                let initialIndex = 0;
+                const targetStr = `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, '0')}-${String(target.getDate()).padStart(2, '0')}`;
+                initialIndex = 0;
                 for (let i = 0; i < currentRaces.length; i++) {
                     if (currentRaces[i].date && currentRaces[i].date <= targetStr) {
                         initialIndex = i;
                         break;
                     }
                 }
-
-                raceSelect.value = initialIndex;
-                handleRaceChange();
             }
+            raceSelect.value = initialIndex;
         }
 
-        function handleRaceChange() {
-            const raceIndex = document.getElementById('raceSelect').value;
-            const race = currentRaces[raceIndex];
-            if (!race) return;
+        function applySelectedRaceConfig() {
+            const race = currentRaces[document.getElementById('raceSelect').value];
+            if (!race) return false;
 
             const url = race.results_url || '';
             const idMatch = url.match(/\/d\/([a-zA-Z0-9-_]+)/);
@@ -371,23 +359,29 @@
             gid = gidMatch ? gidMatch[1] : '0';
 
             document.getElementById('sourceInfo').innerText = `Sheet ID: ${sheetId} | GID: ${gid}`;
+            return true;
+        }
+
+        async function loadRaces() {
+            try {
+                currentRaces = await fetchRacesConfig();
+            } catch (e) {
+                currentRaces = FALLBACK_RACES.races;
+            }
+            populateRaceSelect();
+            if (currentRaces.length > 0) {
+                handleRaceChange();
+            }
+        }
+
+        function handleRaceChange() {
+            if (!applySelectedRaceConfig()) return;
 
             document.getElementById('bibSelect').value = "";
             document.getElementById('classSelect').value = "";
             allData = [];
-            errorData = [];
-            anomalies = [];
             allRacerRows = [];
-
-            const showAnomaliesCheckbox = document.getElementById('showStationAnomalies');
-            if (showAnomaliesCheckbox) {
-                if (race && race.raw_results_url) {
-                    showAnomaliesCheckbox.disabled = false;
-                } else {
-                    showAnomaliesCheckbox.disabled = true;
-                    showAnomaliesCheckbox.checked = false;
-                }
-            }
+            issues = [];
 
             preloadData();
         }
@@ -395,11 +389,21 @@
         async function refreshData() {
             const btn = document.getElementById('refreshBtn');
             const icon = document.getElementById('refreshIcon');
+            const raceSelect = document.getElementById('raceSelect');
+            const currentRaceName = currentRaces[raceSelect.value] ? currentRaces[raceSelect.value].name : null;
             const currentClass = document.getElementById('classSelect').value;
             const currentName = document.getElementById('bibSelect').value;
 
             btn.disabled = true;
             icon.classList.add('refresh-spin');
+
+            try {
+                currentRaces = await fetchRacesConfig();
+                populateRaceSelect(currentRaceName);
+                applySelectedRaceConfig();
+            } catch (e) {
+                // Keep existing races config if races.json cannot be reloaded
+            }
 
             await preloadData();
 
@@ -417,13 +421,20 @@
             btn.disabled = false;
         }
 
+        async function fetchCsvRows(url) {
+            const response = await fetch(url);
+            if (!response.ok) throw new Error('Failed to fetch spreadsheet.');
+            const csvText = await response.text();
+            return { csvText, ...parseCSV(csvText) };
+        }
+
         async function preloadData() {
             const bibSelect = document.getElementById('bibSelect');
             const classSelect = document.getElementById('classSelect');
             const loading = document.getElementById('loading');
             const emptyState = document.getElementById('emptyState');
             const statusMessage = document.getElementById('statusMessage');
-            const errorsContainer = document.getElementById('errorsContainer');
+            const issuesContainer = document.getElementById('issuesContainer');
             const dataSizeInfo = document.getElementById('dataSizeInfo');
 
             bibSelect.disabled = true;
@@ -431,57 +442,39 @@
             loading.classList.remove('hidden');
             emptyState.classList.add('hidden');
             statusMessage.classList.add('hidden'); // Clear previous error messages
-            if (errorsContainer) errorsContainer.classList.add('hidden');
+            if (issuesContainer) issuesContainer.classList.add('hidden');
             if (dataSizeInfo) dataSizeInfo.innerText = '';
 
-            try {
-                const url = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}&t=${new Date().getTime()}`;
-                const response = await fetch(url);
-                if (!response.ok) throw new Error('Failed to fetch spreadsheet.');
+            const race = currentRaces[document.getElementById('raceSelect').value];
+            const rawUrl = race ? sheetCsvUrl(race.raw_results_url) : null;
 
-                const csvText = await response.text();
+            try {
+                // Fetch the results and raw results sheets in parallel. A failure
+                // to load the raw sheet is reported as an issue, not a fatal error.
+                const resultsPromise = fetchCsvRows(`https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}&t=${new Date().getTime()}`);
+                const rawPromise = rawUrl ? fetchCsvRows(rawUrl).catch(err => err) : Promise.resolve(null);
+                const [resultsSheet, rawSheet] = await Promise.all([resultsPromise, rawPromise]);
 
                 if (dataSizeInfo) {
-                    const byteSize = new Blob([csvText]).size;
+                    const byteSize = new Blob([resultsSheet.csvText]).size;
                     dataSizeInfo.innerText = `Data retrieved: ${formatBytes(byteSize)}`;
                 }
 
-                const { headers, rows } = parseCSV(csvText);
-
+                const { headers, rows } = resultsSheet;
                 if (!headers.includes(COL_BIB)) {
                     throw new Error(`Critical column "${COL_BIB}" not found.`);
                 }
 
                 allRacerRows = rows;
+                allData = processResultsData(rows).allData;
 
-                const processed = processResultsData(rows);
-                allData = processed.allData;
-                errorData = processed.errorData;
-                anomalies = [];
-
-                // 2. Fetch raw results if raw_results_url is specified and checkbox is checked
-                const showAnomaliesChecked = document.getElementById('showStationAnomalies') && document.getElementById('showStationAnomalies').checked;
-                const raceIndex = document.getElementById('raceSelect').value;
-                const race = currentRaces[raceIndex];
-                if (showAnomaliesChecked && race && race.raw_results_url) {
-                    const rawUrlMatch = race.raw_results_url.match(/\/d\/([a-zA-Z0-9-_]+)/);
-                    const rawSheetId = rawUrlMatch ? rawUrlMatch[1] : '';
-                    const rawGidMatch = race.raw_results_url.match(/[?&]gid=([0-9]+)/);
-                    const rawGid = rawGidMatch ? rawGidMatch[1] : '0';
-
-                    if (rawSheetId && rawGid) {
-                        try {
-                            const rawUrl = `https://docs.google.com/spreadsheets/d/${rawSheetId}/export?format=csv&gid=${rawGid}&t=${new Date().getTime()}`;
-                            const rawResponse = await fetch(rawUrl);
-                            if (rawResponse.ok) {
-                                const rawCsvText = await rawResponse.text();
-                                const parsedRaw = parseCSV(rawCsvText);
-                                anomalies = checkStationAnomalies(parsedRaw.rows);
-                            }
-                        } catch (rawErr) {
-                            console.error('Failed to fetch raw results for anomaly check:', rawErr);
-                        }
-                    }
+                const rawFailed = rawSheet instanceof Error;
+                if (rawFailed) console.error('Failed to fetch raw results:', rawSheet);
+                hasRawSheet = !!rawSheet && !rawFailed;
+                issues = validateRace({ rawRows: hasRawSheet ? rawSheet.rows : null, resultsRows: rows });
+                if (rawFailed) {
+                    issues.unshift({ severity: 'error', code: 'RAW_SHEET_UNAVAILABLE', bib: null, run: null,
+                        message: 'Could not load the raw results sheet; station checks were skipped.', rows: [] });
                 }
 
                 populateClassSelect(allData);
@@ -495,8 +488,8 @@
                 console.error(error);
                 showMessage(error.message, 'text-red-500');
                 allData = [];
-                errorData = [];
-                anomalies = [];
+                allRacerRows = [];
+                issues = [];
                 emptyState.classList.remove('hidden');
                 // Hide table/results on failure
                 document.getElementById('resultsContainer').innerHTML = '';
@@ -669,20 +662,15 @@
             };
 
             filteredResults = allData.filter(row => classFilter(row) && racerFilter(row) && rankFilter(row));
-            const filteredErrors = errorData.filter(row => classFilter(row) && racerFilter(row));
-
-            const showAnomaliesChecked = document.getElementById('showStationAnomalies') && document.getElementById('showStationAnomalies').checked;
-            let filteredAnomalies = showAnomaliesChecked ? anomalies : [];
-            if (showAnomaliesChecked) {
-                if (nameValue) {
-                    const racerBibs = [...new Set(allData.filter(r => r[COL_NAME] === nameValue).map(r => (r['Bib #'] || '').toString().trim()))];
-                    filteredAnomalies = filteredAnomalies.filter(a => racerBibs.includes(a.bib));
-                }
-                if (classValue && classValue !== '*COMBINE*') {
-                    const classBibs = [...new Set(allData.filter(r => r[COL_CLASS] === classValue).map(r => (r['Bib #'] || '').toString().trim()))];
-                    filteredAnomalies = filteredAnomalies.filter(a => classBibs.includes(a.bib));
-                }
-            }
+            // Issues follow the same class/racer filters, matched by bib.
+            // Issues not tied to a bib are only shown when no filter is active.
+            const filteredIssues = issues.filter(issue => {
+                if (!issue.bib) return !nameValue && (!classValue || classValue === '*COMBINE*');
+                const bibRows = allRacerRows.filter(r => (r[COL_BIB] || '').toString().trim() === issue.bib);
+                if (nameValue && !bibRows.some(racerFilter)) return false;
+                if (classValue && classValue !== '*COMBINE*' && !bibRows.some(classFilter)) return false;
+                return true;
+            });
 
             const showGraph = document.getElementById('showGraph') && document.getElementById('showGraph').checked;
             const statsDashboard = document.getElementById('statsDashboard');
@@ -694,8 +682,9 @@
                     statsDashboard.classList.add('hidden');
                 }
             }
+            const showDataIssues = document.getElementById('showDataIssues') && document.getElementById('showDataIssues').checked;
             renderResults(filteredResults);
-            renderErrors(filteredErrors, filteredAnomalies);
+            renderIssues(filteredIssues, showDataIssues);
         }
 
         function updateCharts() {
@@ -894,13 +883,15 @@
                     const rowClass = row[COL_CLASS] || '—';
                     const safeName = name.replace(/'/g, "\\'").replace(/"/g, "&quot;");
                     const safeRowClass = rowClass.replace(/'/g, "\\'").replace(/"/g, "&quot;");
+                    const runIssues = issuesForRun(bib.toString().trim(), runNum.toString().trim());
+                    const issueBadge = runIssues.length === 0 ? '' : `<span class="ml-1 cursor-pointer ${runIssues.some(i => i.severity === 'error') ? 'text-red-600' : 'text-amber-500'}" title="${escapeHtml(runIssues.map(i => i.message).join('\n'))}" onclick="showIssuesPanel()">⚠</span>`;
 
                     tableHtml += `
                         <tr class="hover:bg-blue-50 transition-colors">
                             <td class="px-3 py-2 font-bold text-gray-900">${bib}</td>
                             <td class="px-3 py-2 text-gray-700 font-semibold truncate max-w-[120px] whitespace-nowrap cursor-pointer hover:text-blue-600 underline decoration-transparent hover:decoration-blue-600 transition-colors" onclick="filterByName('${safeName}')" title="Filter to this racer">${name}</td>
                             ${isCombined ? `<td class="px-3 py-2 text-gray-600 font-medium whitespace-nowrap cursor-pointer hover:text-blue-600 underline decoration-transparent hover:decoration-blue-600 transition-colors" onclick="filterByClass('${safeRowClass}')" title="Filter to this class">${rowClass}</td>` : ''}
-                            <td class="px-3 py-2 font-bold text-blue-600">#${runNum}</td>
+                            <td class="px-3 py-2 font-bold text-blue-600 whitespace-nowrap">#${runNum}${issueBadge}</td>
                             ${dynamicKeys.map(key => {
                                 if (key === 'Total Score') {
                                     const fastest = fastestScores[row[COL_CLASS]];
@@ -928,96 +919,146 @@
             container.innerHTML = tableHtml;
         }
 
-        function renderErrors(errorRows, anomaliesList = []) {
-            const container = document.getElementById('errorsContainer');
+        function escapeHtml(value) {
+            return (value ?? '').toString()
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+
+        const SEVERITY_STYLES = {
+            error: { label: 'Error', pill: 'bg-red-100 text-red-800', dot: 'bg-red-500' },
+            warning: { label: 'Warning', pill: 'bg-amber-100 text-amber-800', dot: 'bg-amber-500' },
+            info: { label: 'Info', pill: 'bg-gray-100 text-gray-600', dot: 'bg-gray-400' }
+        };
+
+        // Issues (error/warning) that apply to a results-table row, for the inline badge.
+        function issuesForRun(bib, run) {
+            return issues.filter(i => i.severity !== 'info' && i.bib === bib && (i.run === null || i.run === run));
+        }
+
+        function renderIssueRows(rows) {
+            if (!rows || rows.length === 0) return '';
+            return `
+                <div class="mt-1 ml-4 space-y-1">
+                    ${rows.map(row => {
+                        const rowBadge = row._rowNumber != null
+                            ? `<span class="whitespace-nowrap font-bold text-gray-800"><span class="text-gray-400 font-normal">Row:</span> ${escapeHtml(row._rowNumber)}</span>`
+                            : '';
+                        const fields = Object.entries(row)
+                            .filter(([k, v]) => k && (v ?? '').toString().trim() !== '' && !(/^Gate #\d+$/.test(k) && v === 'Clean'))
+                            .map(([k, v]) => `<span class="whitespace-nowrap"><span class="text-gray-400">${escapeHtml(k)}:</span> ${escapeHtml(v)}</span>`);
+                        if (rowBadge) fields.unshift(rowBadge);
+                        return `<div class="text-[11px] font-mono text-gray-600 bg-white/70 rounded px-2 py-1 border border-gray-100">${fields.join('<span class="text-gray-300"> · </span>')}</div>`;
+                    }).join('')}
+                </div>`;
+        }
+
+        function showIssuesPanel() {
+            const checkbox = document.getElementById('showDataIssues');
+            if (checkbox && !checkbox.checked) {
+                checkbox.checked = true;
+                updateDisplay();
+            }
+            const container = document.getElementById('issuesContainer');
+            if (container) container.scrollIntoView({ behavior: 'smooth' });
+        }
+
+        function renderIssues(issueList, visible = true) {
+            const container = document.getElementById('issuesContainer');
             if (!container) return;
 
-            if ((!errorRows || errorRows.length === 0) && (!anomaliesList || anomaliesList.length === 0)) {
+            if (!visible) {
                 container.classList.add('hidden');
                 container.innerHTML = '';
                 return;
             }
-
             container.classList.remove('hidden');
 
-            let html = '';
+            const rawNote = hasRawSheet ? '' : `
+                <p class="text-xs text-gray-500 italic mb-2">No raw results sheet is configured for this race, so station checks are unavailable.</p>`;
 
-            if (errorRows && errorRows.length > 0) {
-                html += `
-                <details class="bg-red-50 rounded-xl shadow-md border border-red-200 group mb-4" open>
-                    <summary class="text-lg font-bold text-red-800 p-6 cursor-pointer select-none flex items-center justify-between list-none outline-none [&::-webkit-details-marker]:hidden">
-                        <div class="flex items-center gap-2">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-red-600 flex-shrink-0"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
-                            <span>Reporting anomalies</span>
-                            <span class="ml-2 bg-red-200 text-red-800 text-xs px-2.5 py-0.5 rounded-full font-bold">${errorRows.length}</span>
+            if (!issueList || issueList.length === 0) {
+                container.innerHTML = `
+                    <div class="bg-white rounded-xl shadow-md border border-emerald-200 p-6">
+                        <div class="flex items-center gap-2 text-emerald-700 font-bold">
+                            <span>No data issues found.</span>
                         </div>
-                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-red-600 transition-transform duration-200 group-open:rotate-180"><polyline points="6 9 12 15 18 9"></polyline></svg>
-                    </summary>
-                    <div class="overflow-x-auto px-6 pb-6 pt-0">
-                        <table class="w-full text-sm text-left">
-                            <thead class="bg-red-100 text-red-800 uppercase text-[10px] font-bold tracking-wider">
-                                <tr>
-                                    <th class="px-3 py-2 border-b border-red-200">Bib</th>
-                                    <th class="px-3 py-2 border-b border-red-200">Name</th>
-                                    <th class="px-3 py-2 border-b border-red-200">Class</th>
-                                    <th class="px-3 py-2 border-b border-red-200">Run</th>
-                                    <th class="px-3 py-2 border-b border-red-200">Raw Time</th>
-                                </tr>
-                            </thead>
-                            <tbody class="divide-y divide-red-100">
-                                ${errorRows.map(row => {
-                                    const bib = row['Bib #'] || '—';
-                                    const name = row['Name'] || '—';
-                                    const cls = row[COL_CLASS] || '—';
-                                    const runNum = (row['Run #'] || row['Run'] || '1').toString().trim();
-                                    const timeStr = row[COL_TIME] || '—';
-                                    return `
-                                        <tr class="hover:bg-red-100 transition-colors">
-                                            <td class="px-3 py-2 font-bold text-red-900">${bib}</td>
-                                            <td class="px-3 py-2 text-red-800 font-semibold">${name}</td>
-                                            <td class="px-3 py-2 text-red-800">${cls}</td>
-                                            <td class="px-3 py-2 font-bold text-red-800">${runNum}</td>
-                                            <td class="px-3 py-2 text-red-800">${timeStr}</td>
-                                        </tr>
-                                    `;
-                                }).join('')}
-                            </tbody>
-                        </table>
-                    </div>
-                </details>
-                `;
+                        ${rawNote ? `<div class="mt-2">${rawNote}</div>` : ''}
+                    </div>`;
+                return;
             }
 
-            if (anomaliesList && anomaliesList.length > 0) {
-                html += `
-                <details class="bg-amber-50 rounded-xl shadow-md border border-amber-200 group" open>
-                    <summary class="text-lg font-bold text-amber-800 p-6 cursor-pointer select-none flex items-center justify-between list-none outline-none [&::-webkit-details-marker]:hidden">
-                        <div class="flex items-center gap-2">
-                            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-amber-600 flex-shrink-0"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-                            <span>Station Anomalies</span>
-                            <span class="ml-2 bg-amber-200 text-amber-800 text-xs px-2.5 py-0.5 rounded-full font-bold">${anomaliesList.length}</span>
+            const counts = countBySeverity(issueList);
+            const countPills = ['error', 'warning', 'info']
+                .filter(sev => counts[sev] > 0)
+                .map(sev => `<span class="text-xs px-2.5 py-0.5 rounded-full font-bold ${SEVERITY_STYLES[sev].pill}">${counts[sev]} ${SEVERITY_STYLES[sev].label.toLowerCase()}${counts[sev] === 1 ? '' : 's'}</span>`)
+                .join('');
+
+            // Group by bib, preserving validateRace's sort order.
+            const groups = [];
+            const byBib = new Map();
+            issueList.forEach(issue => {
+                const key = issue.bib ?? '';
+                if (!byBib.has(key)) {
+                    byBib.set(key, []);
+                    groups.push(key);
+                }
+                byBib.get(key).push(issue);
+            });
+
+            const groupHtml = groups.map(bib => {
+                let heading = 'General';
+                if (bib) {
+                    const racer = allRacerRows.find(r => (r[COL_BIB] || '').toString().trim() === bib);
+                    const name = racer && racer[COL_NAME];
+                    const cls = racer && racer[COL_CLASS];
+                    const nameHtml = name
+                        ? `<span class="cursor-pointer hover:text-blue-600 underline decoration-transparent hover:decoration-blue-600" onclick="filterByName('${escapeHtml(name.replace(/\\/g, '\\\\').replace(/'/g, "\\'"))}')" title="Filter to this racer">${escapeHtml(name)}</span>`
+                        : '<span class="italic text-gray-400">no name</span>';
+                    heading = `Bib ${escapeHtml(bib)} · ${nameHtml}${cls ? ` · <span class="text-gray-500 font-medium">${escapeHtml(cls)}</span>` : ''}`;
+                }
+                const items = byBib.get(bib).map(issue => {
+                    const style = SEVERITY_STYLES[issue.severity];
+                    const line = `
+                        <span class="inline-block w-2 h-2 rounded-full ${style.dot} flex-shrink-0 mt-1.5"></span>
+                        <span>${issue.run ? `<span class="font-bold text-blue-700">Run ${escapeHtml(issue.run)}:</span> ` : ''}${escapeHtml(issue.message)}
+                            <span class="text-[10px] text-gray-400 font-mono ml-1">${issue.code}</span></span>`;
+                    if (!issue.rows || issue.rows.length === 0) {
+                        return `<li class="flex gap-2">${line}</li>`;
+                    }
+                    return `
+                        <li>
+                            <details class="group/issue">
+                                <summary class="flex gap-2 cursor-pointer list-none [&::-webkit-details-marker]:hidden">${line}
+                                    <span class="text-[10px] text-gray-400 group-open/issue:hidden whitespace-nowrap mt-0.5">show rows</span>
+                                </summary>
+                                ${renderIssueRows(issue.rows)}
+                            </details>
+                        </li>`;
+                }).join('');
+                return `
+                    <div class="py-3 border-t border-gray-200 first:border-t-0">
+                        <div class="text-sm font-bold text-gray-800 mb-1">${heading}</div>
+                        <ul class="space-y-1 text-sm text-gray-700">${items}</ul>
+                    </div>`;
+            }).join('');
+
+            container.innerHTML = `
+                <details class="bg-white rounded-xl shadow-md border ${counts.error ? 'border-red-200' : 'border-amber-200'} group" ${counts.error || counts.warning ? 'open' : ''}>
+                    <summary class="text-lg font-bold text-gray-800 p-6 cursor-pointer select-none flex items-center justify-between list-none outline-none [&::-webkit-details-marker]:hidden">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="${counts.error ? 'text-red-600' : 'text-amber-600'} flex-shrink-0"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                            <span>Data issues</span>
+                            ${countPills}
                         </div>
-                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-amber-600 transition-transform duration-200 group-open:rotate-180"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-gray-400 transition-transform duration-200 group-open:rotate-180"><polyline points="6 9 12 15 18 9"></polyline></svg>
                     </summary>
                     <div class="px-6 pb-6 pt-0">
-                        <ul class="list-disc pl-5 space-y-2 text-amber-900 font-medium">
-                            ${anomaliesList.map(a => {
-                                const matched = allRacerRows.find(r => (r[COL_BIB] || '').toString().trim() === a.bib);
-                                let displayMessage = a.message;
-                                if (matched) {
-                                    const name = matched[COL_NAME] || 'Unknown Racer';
-                                    const cls = matched[COL_CLASS] || 'Unknown Class';
-                                    displayMessage = a.message.replace(`Bib ${a.bib}`, `Bib ${a.bib} (${name} - ${cls})`);
-                                }
-                                return `<li>${displayMessage}</li>`;
-                            }).join('')}
-                        </ul>
+                        ${rawNote}
+                        ${groupHtml}
                     </div>
                 </details>
-                `;
-            }
-
-            container.innerHTML = html;
+            `;
         }
 
         function showMessage(text, colorClass) {
@@ -1025,39 +1066,6 @@
             statusMessage.innerText = text;
             statusMessage.className = `mt-2 text-sm font-medium ${colorClass}`;
             statusMessage.classList.remove('hidden');
-        }
-
-        async function handleShowStationAnomaliesChange() {
-            const isChecked = document.getElementById('showStationAnomalies').checked;
-            if (isChecked && anomalies.length === 0) {
-                const loading = document.getElementById('loading');
-                loading.classList.remove('hidden');
-                try {
-                    const raceIndex = document.getElementById('raceSelect').value;
-                    const race = currentRaces[raceIndex];
-                    if (race && race.raw_results_url) {
-                        const rawUrlMatch = race.raw_results_url.match(/\/d\/([a-zA-Z0-9-_]+)/);
-                        const rawSheetId = rawUrlMatch ? rawUrlMatch[1] : '';
-                        const rawGidMatch = race.raw_results_url.match(/[?&]gid=([0-9]+)/);
-                        const rawGid = rawGidMatch ? rawGidMatch[1] : '0';
-
-                        if (rawSheetId && rawGid) {
-                            const rawUrl = `https://docs.google.com/spreadsheets/d/${rawSheetId}/export?format=csv&gid=${rawGid}&t=${new Date().getTime()}`;
-                            const rawResponse = await fetch(rawUrl);
-                            if (rawResponse.ok) {
-                                const rawCsvText = await rawResponse.text();
-                                const parsedRaw = parseCSV(rawCsvText);
-                                anomalies = checkStationAnomalies(parsedRaw.rows);
-                            }
-                        }
-                    }
-                } catch (rawErr) {
-                    console.error('Failed to fetch raw results for anomaly check:', rawErr);
-                } finally {
-                    loading.classList.add('hidden');
-                }
-            }
-            updateDisplay();
         }
 
         // Expose functions called by HTML event attributes to window
@@ -1070,7 +1078,7 @@
         window.filterByName = filterByName;
         window.filterByClass = filterByClass;
         window.updateDisplay = updateDisplay;
-        window.handleShowStationAnomaliesChange = handleShowStationAnomaliesChange;
+        window.showIssuesPanel = showIssuesPanel;
 
         window.addEventListener('DOMContentLoaded', init);
     </script>

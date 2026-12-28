@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseCSV, parseToNumeric, formatBytes, processResultsData, checkStationAnomalies, getFastestScoresByClass, formatScoreDisplay } from './results.js';
+import { parseCSV, parseToNumeric, formatBytes, processResultsData, sheetCsvUrl, getFastestScoresByClass, formatScoreDisplay } from './results.js';
 
 
 describe('results.js unit tests', () => {
@@ -33,6 +33,18 @@ describe('results.js unit tests', () => {
             const { headers, rows } = parseCSV('');
             expect(headers).toEqual([]);
             expect(rows).toEqual([]);
+        });
+
+        it('should record 1-based spreadsheet row numbers on parsed rows', () => {
+            const csv1 = 'Bib #,Name\n1,John\n\n2,Jane';
+            const r1 = parseCSV(csv1).rows;
+            expect(r1[0]._rowNumber).toBe(2);
+            expect(r1[1]._rowNumber).toBe(4);
+
+            const csv2 = 'Totals,\nBib #,Name\n1,John\n2,Jane';
+            const r2 = parseCSV(csv2).rows;
+            expect(r2[0]._rowNumber).toBe(3);
+            expect(r2[1]._rowNumber).toBe(4);
         });
     });
 
@@ -74,147 +86,29 @@ describe('results.js unit tests', () => {
     });
 
     describe('processResultsData', () => {
-        it('should separate valid and error rows', () => {
+        it('should keep rows with plausible or empty times and drop the rest', () => {
             const rows = [
                 { 'Bib #': '1', 'Run #': '1', 'Raw Time': '120.5' },
-                { 'Bib #': '2', 'Run #': '3', 'Raw Time': '130.2' }, // error: run # is 3
-                { 'Bib #': '3', 'Run #': '2', 'Raw Time': '0' },     // error: time is 0
-                { 'Bib #': '4', 'Run #': '2', 'Raw Time': '950' }    // excluded from allData: time > 900
+                { 'Bib #': '2', 'Run #': '3', 'Raw Time': '130.2' },
+                { 'Bib #': '3', 'Run #': '2', 'Raw Time': '0' },
+                { 'Bib #': '4', 'Run #': '2', 'Raw Time': '950' },
+                { 'Bib #': '5', 'Run #': '1', 'Raw Time': '' }
             ];
-            const { allData, errorData } = processResultsData(rows);
-            expect(allData.map(r => r['Bib #'])).toEqual(['1', '2']);
-            expect(errorData.map(r => r['Bib #'])).toEqual(['2', '3']);
-        });
-
-        it('should handle rows with empty or missing times', () => {
-            const rows = [
-                { 'Bib #': '1', 'Run #': '1', 'Raw Time': '' },
-                { 'Bib #': '2', 'Run #': '1', 'Raw Time': '120.5' }
-            ];
-            const { allData, errorData } = processResultsData(rows);
-            // Empty time should be treated as null, which is allowed in allData but not an error
-            expect(allData.map(r => r['Bib #'])).toEqual(['1', '2']);
-            expect(errorData).toEqual([]);
+            const { allData } = processResultsData(rows);
+            expect(allData.map(r => r['Bib #'])).toEqual(['1', '2', '5']);
         });
     });
 
-    describe('checkStationAnomalies', () => {
-        it('should return no anomalies for a complete, well-formed single run', () => {
-            const rows = [
-                { 'Bib #': '1', 'Station': 'Station A', 'Timestamp': '2026-07-01 10:00:00' },
-                { 'Bib #': '1', 'Station': 'Station B', 'Timestamp': '2026-07-01 10:01:00' },
-                { 'Bib #': '1', 'Station': 'Station C', 'Timestamp': '2026-07-01 10:02:00' },
-                { 'Bib #': '1', 'Station': 'Station D', 'Timestamp': '2026-07-01 10:03:00' },
-                { 'Bib #': '1', 'Station': 'Finish', 'Timestamp': '2026-07-01 10:04:00' }
-            ];
-            expect(checkStationAnomalies(rows)).toEqual([]);
+    describe('sheetCsvUrl', () => {
+        it('should build a CSV export URL from an edit URL', () => {
+            const url = sheetCsvUrl('https://docs.google.com/spreadsheets/d/abc-123_X/edit?gid=42#gid=42');
+            expect(url).toMatch(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/abc-123_X\/export\?format=csv&gid=42&t=\d+$/);
         });
 
-        it('should handle multi-run grouping with at least 10 minutes gap', () => {
-            const rows = [
-                // Run 1: 10:00 to 10:04
-                { 'Bib #': '1', 'Station': 'Station A', 'Timestamp': '2026-07-01 10:00:00' },
-                { 'Bib #': '1', 'Station': 'Station B', 'Timestamp': '2026-07-01 10:01:00' },
-                { 'Bib #': '1', 'Station': 'Station C', 'Timestamp': '2026-07-01 10:02:00' },
-                { 'Bib #': '1', 'Station': 'Station D', 'Timestamp': '2026-07-01 10:03:00' },
-                { 'Bib #': '1', 'Station': 'Finish', 'Timestamp': '2026-07-01 10:04:00' },
-                // Run 2: starting at 10:15 (11 minutes gap)
-                { 'Bib #': '1', 'Station': 'Station A', 'Timestamp': '2026-07-01 10:15:00' },
-                { 'Bib #': '1', 'Station': 'Station B', 'Timestamp': '2026-07-01 10:16:00' },
-                { 'Bib #': '1', 'Station': 'Station C', 'Timestamp': '2026-07-01 10:17:00' },
-                { 'Bib #': '1', 'Station': 'Station D', 'Timestamp': '2026-07-01 10:18:00' },
-                { 'Bib #': '1', 'Station': 'Finish', 'Timestamp': '2026-07-01 10:19:00' }
-            ];
-            expect(checkStationAnomalies(rows)).toEqual([]);
-        });
-
-        it('should report missing stations', () => {
-            const rows = [
-                { 'Bib #': '1', 'Station': 'Station A', 'Timestamp': '2026-07-01 10:00:00' },
-                { 'Bib #': '1', 'Station': 'Station C', 'Timestamp': '2026-07-01 10:02:00' },
-                { 'Bib #': '1', 'Station': 'Finish', 'Timestamp': '2026-07-01 10:04:00' }
-            ];
-            const anomalies = checkStationAnomalies(rows);
-            expect(anomalies.length).toBe(1);
-            expect(anomalies[0]).toEqual({
-                bib: '1',
-                run: '1',
-                message: 'Bib 1 Run 1: missing: Station B, Station D'
-            });
-        });
-
-        it('should report extra/duplicate stations', () => {
-            const rows = [
-                { 'Bib #': '1', 'Station': 'Station A', 'Timestamp': '2026-07-01 10:00:00' },
-                { 'Bib #': '1', 'Station': 'Station A', 'Timestamp': '2026-07-01 10:00:30' }, // duplicate
-                { 'Bib #': '1', 'Station': 'Station B', 'Timestamp': '2026-07-01 10:01:00' },
-                { 'Bib #': '1', 'Station': 'Station C', 'Timestamp': '2026-07-01 10:02:00' },
-                { 'Bib #': '1', 'Station': 'Station D', 'Timestamp': '2026-07-01 10:03:00' },
-                { 'Bib #': '1', 'Station': 'Finish', 'Timestamp': '2026-07-01 10:04:00' }
-            ];
-            const anomalies = checkStationAnomalies(rows);
-            expect(anomalies.length).toBe(1);
-            expect(anomalies[0]).toEqual({
-                bib: '1',
-                run: '1',
-                message: 'Bib 1 Run 1: extra: Station A'
-            });
-        });
-
-        it('should report unexpected stations', () => {
-            const rows = [
-                { 'Bib #': '1', 'Station': 'Station A', 'Timestamp': '2026-07-01 10:00:00' },
-                { 'Bib #': '1', 'Station': 'Station B', 'Timestamp': '2026-07-01 10:01:00' },
-                { 'Bib #': '1', 'Station': 'Station C', 'Timestamp': '2026-07-01 10:02:00' },
-                { 'Bib #': '1', 'Station': 'Station D', 'Timestamp': '2026-07-01 10:03:00' },
-                { 'Bib #': '1', 'Station': 'Finish', 'Timestamp': '2026-07-01 10:04:00' },
-                { 'Bib #': '1', 'Station': 'Station E', 'Timestamp': '2026-07-01 10:04:30' } // unexpected
-            ];
-            const anomalies = checkStationAnomalies(rows);
-            expect(anomalies.length).toBe(1);
-            expect(anomalies[0]).toEqual({
-                bib: '1',
-                run: '1',
-                message: 'Bib 1 Run 1: extra: Station E'
-            });
-        });
-
-        it('should normalize abbreviated station names (e.g. A, B, C, D)', () => {
-            const rows = [
-                { 'Bib #': '1', 'Station': 'A', 'Timestamp': '2026-07-01 10:00:00' },
-                { 'Bib #': '1', 'Station': 'B', 'Timestamp': '2026-07-01 10:01:00' },
-                { 'Bib #': '1', 'Station': 'C', 'Timestamp': '2026-07-01 10:02:00' },
-                { 'Bib #': '1', 'Station': 'D', 'Timestamp': '2026-07-01 10:03:00' },
-                { 'Bib #': '1', 'Station': 'Finish', 'Timestamp': '2026-07-01 10:04:00' }
-            ];
-            expect(checkStationAnomalies(rows)).toEqual([]);
-        });
-
-        it('should return empty anomalies list if columns do not match', () => {
-            const rows = [
-                { 'Name': 'Alice', 'Score': '123' }
-            ];
-            expect(checkStationAnomalies(rows)).toEqual([]);
-        });
-
-        it('should skip anomalies if the run time is 999.00', () => {
-            const rows = [
-                { 'Bib #': '1', 'Station': 'Station A', 'Timestamp': '2026-07-01 10:00:00', 'Converted Time': '' },
-                { 'Bib #': '1', 'Station': 'Finish', 'Timestamp': '2026-07-01 10:04:00', 'Converted Time': '999.00' }
-            ];
-            expect(checkStationAnomalies(rows)).toEqual([]);
-        });
-
-        it('should group by Run # column if present, ignoring time gap', () => {
-            const rows = [
-                // Submitted 2 hours apart but explicitly labeled as Run 2
-                { 'Bib #': '15', 'Station': 'Station A', 'Timestamp': '2026-07-01 10:00:00', 'Run #': '2' },
-                { 'Bib #': '15', 'Station': 'Station B', 'Timestamp': '2026-07-01 10:01:00', 'Run #': '2' },
-                { 'Bib #': '15', 'Station': 'Station C', 'Timestamp': '2026-07-01 12:00:00', 'Run #': '2' }, // 2 hours late
-                { 'Bib #': '15', 'Station': 'Station D', 'Timestamp': '2026-07-01 10:03:00', 'Run #': '2' },
-                { 'Bib #': '15', 'Station': 'Finish', 'Timestamp': '2026-07-01 10:04:00', 'Run #': '2' }
-            ];
-            expect(checkStationAnomalies(rows)).toEqual([]);
+        it('should default gid to 0 and return null for bad URLs', () => {
+            expect(sheetCsvUrl('https://docs.google.com/spreadsheets/d/abc/edit')).toContain('gid=0&');
+            expect(sheetCsvUrl('')).toBeNull();
+            expect(sheetCsvUrl('https://example.com')).toBeNull();
         });
     });
 
