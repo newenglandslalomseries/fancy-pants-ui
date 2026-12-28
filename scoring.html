@@ -44,6 +44,12 @@
             padding-left: 0.25rem; /* 4px */
         }
 
+        /* Highlight for keyboard-selected gate row */
+        .gate-row-selected {
+            box-shadow: 0 0 0 2px #3b82f6;
+            background-color: rgba(59, 130, 246, 0.12) !important;
+        }
+
     </style>
 </head>
 <body class="bg-gray-100 dark:bg-gray-900 text-gray-900 dark:text-gray-100 min-h-screen p-4" ontouchstart="">
@@ -89,7 +95,7 @@
                 </div>
 
                 <!-- Gates Container (Hidden by default) -->
-                <div id="gates-container" class="mb-5 space-y-3 hidden"> <!-- Reduced space-y -->
+                <div id="gates-container" tabindex="0" class="mb-5 space-y-3 hidden rounded-lg p-1 -m-1 focus:outline-none focus:ring-2 focus:ring-blue-500"> <!-- Reduced space-y -->
                     <!-- Gates 1-25 will be dynamically populated or hardcoded here -->
 
                     <!-- Gate 1 -->
@@ -640,7 +646,7 @@
 
 
     <script type="module">
-        import { getStationGateMap, formatTime, convertTimeToSeconds } from './scoring.js';
+        import { getStationGateMap, formatStationName, getAutoSelectedStation, formatTime, convertTimeToSeconds, getNextTabTarget, processGateDigit, getNextGateValue } from './scoring.js?v=3';
 
         const form = document.getElementById('gate-form');
         const stationSelector = document.getElementById('station-selector');
@@ -687,6 +693,68 @@
         let currentSubmissionIsDNF = false;
         let recentSubmissions = []; // Array to store recent submissions
         let pendingSubmissionData = null; // Temporarily store submission data before confirm
+        let selectedGateNum = null; // Currently keyboard-selected gate number
+        let gateDigitBuffer = ''; // Accumulated digits typed while gates have focus
+        let ignoreConfirmUntilEnterKeyUp = false; // Prevent the Enter key that opens the modal from immediately confirming it
+
+        // Keep gate radio inputs out of Tab order so #gates-container is a single Tab stop
+        gatesContainer.querySelectorAll('input[type="radio"]').forEach(radio => {
+            radio.tabIndex = -1;
+        });
+
+        function clearGateSelection() {
+            if (selectedGateNum !== null) {
+                const prevRow = document.getElementById(`gate-${selectedGateNum}`);
+                if (prevRow) prevRow.classList.remove('gate-row-selected');
+            }
+            selectedGateNum = null;
+            gateDigitBuffer = '';
+        }
+
+        function setSelectedGate(gateNum) {
+            if (selectedGateNum !== null) {
+                const prevRow = document.getElementById(`gate-${selectedGateNum}`);
+                if (prevRow) prevRow.classList.remove('gate-row-selected');
+            }
+            selectedGateNum = gateNum;
+            if (gateNum !== null) {
+                const row = document.getElementById(`gate-${gateNum}`);
+                if (row) {
+                    row.classList.add('gate-row-selected');
+                    row.scrollIntoView({ block: 'nearest' });
+                }
+            }
+        }
+
+        function getGateValue(gateNum) {
+            const row = document.getElementById(`gate-${gateNum}`);
+            if (!row) return 'Clean';
+            const checked = row.querySelector('input[type="radio"]:checked');
+            return checked ? checked.value : 'Clean';
+        }
+
+        function setGateValue(gateNum, value) {
+            const row = document.getElementById(`gate-${gateNum}`);
+            if (!row) return;
+            const target = row.querySelector(`input[type="radio"][value="${value}"]`);
+            if (target && !target.disabled) {
+                target.checked = true;
+            }
+        }
+
+        function getTabCycleTargets() {
+            const targets = [];
+            if (!bibSection.classList.contains('hidden') && !bibInput.disabled) {
+                targets.push(bibInput);
+            }
+            if (!gatesContainer.classList.contains('hidden')) {
+                targets.push(gatesContainer);
+            }
+            if (!timeSection.classList.contains('hidden') && !timeInput.disabled) {
+                targets.push(timeInput);
+            }
+            return targets;
+        }
 
         /**
          * Fetches and parses the race metadata from a local JSON file.
@@ -753,14 +821,16 @@
                 const option = document.createElement('option');
 
                 // Use a unique value for the selector, e.g., "Station A"
-                let stationName = station.name;
-                if (stationName === "A" || stationName === "B" || stationName === "C" || stationName === "D") {
-                    stationName = `Station ${station.name}`;
-                }
+                const stationName = formatStationName(station.name);
                 option.value = stationName;
                 option.textContent = stationName;
                 stationSelector.appendChild(option);
             });
+
+            const autoSelectedStation = getAutoSelectedStation(metadata.stations);
+            if (autoSelectedStation) {
+                stationSelector.value = autoSelectedStation;
+            }
         }
 
         /**
@@ -790,8 +860,11 @@
             // Show Bib section
             bibSection.classList.remove('hidden');
             bibInput.disabled = false;
-            // Focus the bib input
+            // Focus the bib input (both immediately and after layout/paint)
             bibInput.focus();
+            requestAnimationFrame(() => {
+                bibInput.focus();
+            });
 
             // Show/hide gates
             if (gatesToShow.length > 0) {
@@ -863,11 +936,74 @@
 
             // Set up event listeners
             stationSelector.addEventListener('change', updateFormVisibility);
+
+            // If a single station was auto-selected, update form visibility immediately
+            if (stationSelector.value) {
+                updateFormVisibility();
+            }
         }
 
         // Auto-format the time input (Right-to-Left fill)
         timeInput.addEventListener('input', function(e) {
             e.target.value = formatTime(e.target.value);
+        });
+
+        // Keyboard support on time input: "d" triggers DNF
+        timeInput.addEventListener('keydown', function(e) {
+            if ((e.key === 'd' || e.key === 'D') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                e.preventDefault();
+                dnfBtn.click();
+            }
+        });
+
+        // Keyboard support on gates container: digits select gate, Space/c/t/f set penalty
+        gatesContainer.addEventListener('keydown', function(e) {
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+            const visibleGates = stationGateMap[stationSelector.value] || [];
+            if (visibleGates.length === 0) return;
+
+            if (/^\d$/.test(e.key)) {
+                e.preventDefault();
+                const result = processGateDigit(gateDigitBuffer, e.key, visibleGates);
+                gateDigitBuffer = result.buffer;
+                setSelectedGate(result.selectedGate);
+                return;
+            }
+
+            if (e.key === 'Backspace') {
+                e.preventDefault();
+                if (gateDigitBuffer.length > 1) {
+                    const nextBuf = gateDigitBuffer.slice(0, -1);
+                    const num = parseInt(nextBuf, 10);
+                    gateDigitBuffer = nextBuf;
+                    setSelectedGate(visibleGates.includes(num) ? num : null);
+                } else {
+                    clearGateSelection();
+                }
+                return;
+            }
+
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                clearGateSelection();
+                return;
+            }
+
+            if (selectedGateNum !== null) {
+                const nextValue = getNextGateValue(getGateValue(selectedGateNum), e.key);
+                if (nextValue) {
+                    e.preventDefault();
+                    setGateValue(selectedGateNum, nextValue);
+                    gateDigitBuffer = '';
+                }
+            }
+        });
+
+        gatesContainer.addEventListener('blur', function(e) {
+            if (!gatesContainer.contains(e.relatedTarget)) {
+                clearGateSelection();
+            }
         });
 
         // Handle form submission
@@ -995,12 +1131,13 @@
         cancelSubmitBtn.addEventListener('click', () => {
             confirmationModal.classList.add('hidden');
             pendingSubmissionData = null;
+            ignoreConfirmUntilEnterKeyUp = false;
             submitBtn.focus();
         });
 
         // Confirm and Submit Data to Google Form
         confirmSubmitBtn.addEventListener('click', async () => {
-            if (!pendingSubmissionData) return;
+            if (!pendingSubmissionData || ignoreConfirmUntilEnterKeyUp) return;
 
             confirmationModal.classList.add('hidden');
             submitBtn.disabled = true;
@@ -1063,6 +1200,7 @@
                         radio.checked = false;
                     }
                 });
+                clearGateSelection();
 
                 // Re-focus Bib Input
                 bibInput.focus();
@@ -1084,22 +1222,68 @@
             }
         });
 
-        // Keyboard handling: Enter on confirmation modal triggers confirm submit
+        // Keyboard handling: modals, Tab cycling between bib/gates/time, and Enter to submit
+        window.addEventListener('keyup', (e) => {
+            if (e.key === 'Enter') {
+                ignoreConfirmUntilEnterKeyUp = false;
+            }
+        });
+        window.addEventListener('blur', () => {
+            ignoreConfirmUntilEnterKeyUp = false;
+        });
+
         window.addEventListener('keydown', (e) => {
             if (!confirmationModal.classList.contains('hidden')) {
                 if (e.key === 'Enter') {
                     if (document.activeElement === cancelSubmitBtn) return;
+                    if (e.repeat || ignoreConfirmUntilEnterKeyUp) {
+                        e.preventDefault();
+                        return;
+                    }
                     e.preventDefault();
                     confirmSubmitBtn.click();
                 } else if (e.key === 'Escape') {
                     e.preventDefault();
                     cancelSubmitBtn.click();
                 }
-            } else if (!recentSubmissionsModal.classList.contains('hidden')) {
+                return;
+            }
+
+            if (!recentSubmissionsModal.classList.contains('hidden')) {
                 if (e.key === 'Escape') {
                     e.preventDefault();
                     closeSubmissionsBtn.click();
                 }
+                return;
+            }
+
+            if (formContent.classList.contains('hidden')) return;
+
+            if (e.key === 'Tab') {
+                const targets = getTabCycleTargets();
+                if (targets.length > 0) {
+                    const activeEl = document.activeElement;
+                    const currentTarget = gatesContainer.contains(activeEl) ? gatesContainer : activeEl;
+                    if (targets.includes(currentTarget)) {
+                        e.preventDefault();
+                        const nextTarget = getNextTabTarget(targets, currentTarget, e.shiftKey);
+                        if (nextTarget) {
+                            nextTarget.focus();
+                        }
+                    }
+                }
+                return;
+            }
+
+            if (e.key === 'Enter') {
+                if (e.repeat) return;
+                const activeEl = document.activeElement;
+                if (activeEl === submitBtn || activeEl === dnfBtn || activeEl === viewSubmissionsBtn || activeEl === stationSelector) {
+                    return;
+                }
+                e.preventDefault();
+                ignoreConfirmUntilEnterKeyUp = true;
+                submitBtn.click();
             }
         });
 

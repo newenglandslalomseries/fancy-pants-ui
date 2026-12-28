@@ -1,14 +1,26 @@
-// --- 1. Get Station Gate Map and Finish Status ---
+// --- 1. Format Station Name & Auto-Selection ---
+export function formatStationName(name) {
+    if (name === "A" || name === "B" || name === "C" || name === "D") {
+        return `Station ${name}`;
+    }
+    return name;
+}
+
+export function getAutoSelectedStation(stations) {
+    if (Array.isArray(stations) && stations.length === 1) {
+        return formatStationName(stations[0].name);
+    }
+    return '';
+}
+
+// --- 2. Get Station Gate Map and Finish Status ---
 export function getStationGateMap(stations) {
     const stationGateMap = {};
     const isFinishStation = {};
     let lastMaxGate = 0;
 
     stations.forEach(station => {
-        let stationName = station.name;
-        if (stationName === "A" || stationName === "B" || stationName === "C" || stationName === "D") {
-            stationName = `Station ${station.name}`;
-        }
+        const stationName = formatStationName(station.name);
         isFinishStation[stationName] = !!station.is_finish;
 
         if (station.max_gate) {
@@ -61,4 +73,65 @@ export function convertTimeToSeconds(timeStr) {
     }
     const num = parseFloat(timeStr);
     return isNaN(num) ? '' : num.toFixed(2);
+}
+
+// --- 4. Keyboard Navigation & Gate Entry Helpers ---
+export function getNextTabTarget(targets, current, shiftKey = false) {
+    if (!Array.isArray(targets) || targets.length === 0) return null;
+    const idx = targets.indexOf(current);
+    if (idx === -1) return targets[0];
+    const delta = shiftKey ? -1 : 1;
+    return targets[(idx + delta + targets.length) % targets.length];
+}
+
+export function processGateDigit(currentBuffer, digit, visibleGates) {
+    if (!/^\d$/.test(digit) || !Array.isArray(visibleGates) || visibleGates.length === 0) {
+        return { buffer: currentBuffer || '', selectedGate: null };
+    }
+
+    const visibleSet = new Set(visibleGates);
+    const visibleStrings = visibleGates.map(String);
+
+    const isExactOrPrefix = (str) => {
+        if (!str || str.startsWith('0')) return false;
+        const num = parseInt(str, 10);
+        if (visibleSet.has(num)) return true;
+        return visibleStrings.some(g => g.startsWith(str));
+    };
+
+    const combined = (currentBuffer || '') + digit;
+    if (isExactOrPrefix(combined)) {
+        const num = parseInt(combined, 10);
+        return {
+            buffer: combined,
+            selectedGate: visibleSet.has(num) ? num : null
+        };
+    }
+
+    if (isExactOrPrefix(digit)) {
+        const num = parseInt(digit, 10);
+        return {
+            buffer: digit,
+            selectedGate: visibleSet.has(num) ? num : null
+        };
+    }
+
+    return {
+        buffer: '',
+        selectedGate: null
+    };
+}
+
+export function getNextGateValue(currentValue, key) {
+    if (typeof key !== 'string') return null;
+    const normalized = key.toLowerCase();
+    if (normalized === 'c') return 'Clean';
+    if (normalized === 't') return 'Touch';
+    if (normalized === 'f') return 'Fifty';
+    if (key === ' ') {
+        if (currentValue === 'Clean') return 'Touch';
+        if (currentValue === 'Touch') return 'Fifty';
+        return 'Clean';
+    }
+    return null;
 }
